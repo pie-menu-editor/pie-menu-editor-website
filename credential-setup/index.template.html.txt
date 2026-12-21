@@ -124,7 +124,7 @@
     <section class="setup-card" id="email-recovery-panel" aria-labelledby="email-recovery-heading" hidden>
       <h2 id="email-recovery-heading">Recover through your purchase email</h2>
       <div id="email-request-fields">
-        <p>We will send a verification code to the email address on your purchase. Your current access stays valid until you confirm replacement.</p>
+        <p>We will send a verification code to the email address on your purchase. Requesting a code does not change your access.</p>
         <div class="field-group">
           <label for="email-provider">Purchased from</label>
           <select id="email-provider"><option value="gumroad">Gumroad</option><option value="lemonsqueezy">Lemon Squeezy</option></select>
@@ -142,8 +142,8 @@
         <button id="email-verify-button" type="button">Verify code</button>
       </div>
       <div id="email-confirm-fields" hidden>
-        <p>Your current Repository token and Recovery secret will stop working when you replace access. Save the new values on the next screen.</p>
-        <label><input id="email-replace-confirmation" type="checkbox"> I want to replace my current Repository access.</label>
+        <p>Replacing access invalidates the old Repository token and Recovery secret. Save both new values on the next screen.</p>
+        <label><input id="email-replace-confirmation" type="checkbox"> <span id="email-confirm-label">I want to replace my current Repository access.</span></label>
         <button id="email-confirm-button" type="button" disabled>Replace access</button>
       </div>
       <button class="secondary" id="email-recovery-cancel" type="button">Back to Recovery secret</button>

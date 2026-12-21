@@ -647,6 +647,7 @@ export function startSetupApplication({
   const emailVerifyButton = documentSource.getElementById("email-verify-button");
   const emailConfirmButton = documentSource.getElementById("email-confirm-button");
   const emailConfirmation = documentSource.getElementById("email-replace-confirmation");
+  const emailConfirmLabel = documentSource.getElementById("email-confirm-label");
   const emailCancel = documentSource.getElementById("email-recovery-cancel");
   let emailRequestId = null;
   function replaceEmailFragment(requestId) {
@@ -941,7 +942,7 @@ export function startSetupApplication({
     );
   }
 
-  function showEmailRecovery(requestId = null) {
+  function showEmailRecovery(requestId = null, confirmation = "resume") {
     currentOperation = "reissue";
     emailRequestId = requestId;
     showVerificationView();
@@ -953,6 +954,19 @@ export function startSetupApplication({
     const verified = requestId !== null && readEmailReceiver(storage, requestId, now())?.verified === true;
     emailCodeFields.hidden = requestId === null || verified;
     emailConfirmFields.hidden = !verified;
+    if (verified && confirmation === "replace") {
+      setupIntro.textContent = "Your email is verified. Confirm to replace your current Repository access.";
+      emailConfirmLabel.textContent = "I want to replace my current Repository access.";
+      emailConfirmButton.textContent = "Replace access";
+    } else if (verified && confirmation === "retrieve") {
+      setupIntro.textContent = "Access was replaced while this page was hidden. Retrieve your new credentials here.";
+      emailConfirmLabel.textContent = "I want to retrieve my new credentials in this browser.";
+      emailConfirmButton.textContent = "Retrieve access details";
+    } else if (verified) {
+      setupIntro.textContent = "If this request already replaced your access, you can retrieve the same credentials here. Otherwise, confirming will replace your current access.";
+      emailConfirmLabel.textContent = "I agree to replace my access if the replacement is still pending.";
+      emailConfirmButton.textContent = "Replace or retrieve access";
+    }
     emailConfirmation.checked = false;
     emailProvider.querySelector('option[value="lemonsqueezy"]').hidden = !config?.lemonEnabled;
     setBusy(false);
@@ -960,6 +974,8 @@ export function startSetupApplication({
 
   async function submitEmailRecovery(action) {
     if (busy || config === null || emailPanel.hidden) return;
+    if (emailRequestId !== emailRecoveryRequestId(windowSource.location.hash)) return;
+    if (action === "request" ? emailRequestId !== null : emailRequestId === null) return;
     clearMessage();
     let body;
     let receiver = null;
@@ -969,8 +985,11 @@ export function startSetupApplication({
         if (!key || key.length > 512 || CONTROL_CHARACTER_PATTERN.test(key)) {
           setMessage("error", "Enter a valid purchase key", "Use the complete key from your purchase receipt."); return;
         }
-        emailRequestId = cryptoSource.randomUUID();
-        body = { request_id: emailRequestId, initiator_proof: createIdempotencyKey(cryptoSource), provider: emailProvider.value, purchase_key: key };
+        const id = cryptoSource.randomUUID();
+        body = { request_id: id, initiator_proof: createIdempotencyKey(cryptoSource), provider: emailProvider.value, purchase_key: key };
+        // The email can arrive even if we leave the page or lose the response.
+        replaceEmailFragment(id);
+        emailRequestId = id;
       } else {
         receiver = readEmailReceiver(storage, emailRequestId, now());
         if (action === "verify") {
@@ -981,7 +1000,11 @@ export function startSetupApplication({
           persistEmailReceiver(storage, emailRequestId, receiver);
           body = { request_id: emailRequestId, receiver_proof: receiver.proof, code: emailCode.value.trim() };
         } else {
-          if (!receiver?.verified || !emailConfirmation.checked) return;
+          if (!receiver?.verified) {
+            showEmailRecovery(emailRequestId);
+            setMessage("error", "Verification is no longer available", "Open the link and enter the code from the same email in this browser."); return;
+          }
+          if (!emailConfirmation.checked) return;
           persistEmailReceiver(storage, emailRequestId, receiver);
           body = { request_id: emailRequestId, receiver_proof: receiver.proof };
         }
@@ -996,31 +1019,66 @@ export function startSetupApplication({
     body = null;
     emailPurchase.value = "";
     emailCode.value = "";
+    function stillCurrent() {
+      if (!guard.isCurrent(operation.epoch) || requestId !== emailRecoveryRequestId(windowSource.location.hash)) return false;
+      const stored = readEmailReceiver(storage, requestId, now());
+      if (receiver && stored?.proof !== receiver.proof) {
+        showEmailRecovery(requestId);
+        setMessage("info", "This recovery request changed", "Check whether setup was finished in another tab.");
+        return false;
+      }
+      if (action !== "confirm" && stored?.verified) {
+        showEmailRecovery(requestId);
+        return false;
+      }
+      return true;
+    }
+    function unknownResult() {
+      showEmailRecovery(requestId);
+      if (action === "request") {
+        setMessage("info", "Check your purchase email", "We could not confirm that the email was sent. If it arrives, enter its code here. If it does not arrive, wait a minute before starting a new request.");
+      } else if (action === "confirm") {
+        setMessage("info", "Check your replacement", "The result could not be confirmed. Continue here with the same request to retrieve your credentials or finish replacing access.");
+      } else {
+        setMessage("error", "Verification could not be confirmed", "Enter the code from the same email again in this browser.");
+      }
+    }
     try {
       const { response, payload } = await pending;
-      if (!guard.isCurrent(operation.epoch) || documentSource.visibilityState !== "visible") return;
+      // Non-secret progress can continue in a background tab. Credentials cannot.
+      if (!stillCurrent()) return;
       if (action === "request" && response.status === 202) {
-        replaceEmailFragment(requestId);
         showEmailRecovery(requestId);
         setMessage("info", "Check your purchase email", "If this purchase is eligible, a code will arrive at its registered email address. Check spam too. If it does not arrive, wait a minute before requesting another email or contact support.");
       } else if (action === "verify" && response.ok && payload?.status === "verified") {
         persistEmailReceiver(storage, requestId, { ...receiver, verified: true });
-        showEmailRecovery(requestId);
-        setMessage("success", "Email verified", "Confirm replacement within 15 minutes. Your current access is still valid.");
+        showEmailRecovery(requestId, "replace");
+        setMessage("success", "Email verified", "Confirm replacement within 15 minutes of verifying your email.");
+      } else if (action === "verify" && response.ok && payload?.status === "unavailable") {
+        setMessage("error", "The code could not be verified", "Check the link and code from the same email. If the code has expired, request a new email.");
       } else if (action === "confirm" && response.ok) {
-        if (!currentDocumentCanRender(operation.epoch, "reissue", receiver.proof)) return;
         const delivery = parseCredentialDelivery(payload);
-        if (delivery.kind === "delivered") renderDelivery("reissue", receiver.proof, delivery);
-        else if (delivery.kind === "terminal" && delivery.status === "delivered_and_acknowledged") completeWithoutCredentials(receiver.proof, "reissue");
+        if (delivery.kind === "delivered") {
+          if (currentDocumentCanRender(operation.epoch, "reissue", receiver.proof)) renderDelivery("reissue", receiver.proof, delivery);
+          else showEmailRecovery(requestId, "retrieve");
+        } else if (delivery.kind !== "terminal") unknownResult();
+        else if (delivery.status === "delivered_and_acknowledged") completeWithoutCredentials(receiver.proof, "reissue");
         else setMessage("error", "This delivery is no longer available", "Use your saved Recovery secret or contact support. Do not share any secret with support.");
-      } else if (response.status === 429 || response.status >= 500) {
+      } else if (response.status >= 500 || response.status === 408 || response.ok) {
+        unknownResult();
+      } else if (action === "request") {
+        replaceEmailFragment(null);
+        showEmailRecovery();
+        setMessage("error", "The email request was not accepted", "Check your purchase key and try again in a minute.");
+      } else if (response.status === 429 || (action === "confirm" && response.status === 409)) {
+        showEmailRecovery(requestId);
         setMessage("error", "Please try again shortly", "The result could not be confirmed. Stay in this browser and retry the same step.");
       } else {
         setMessage("error", action === "verify" ? "The code could not be verified" : "This recovery request could not be used",
           "Check the code and the link from the same email. If the request has expired or access was already replaced, use your saved Recovery secret or request a new email.");
       }
     } catch {
-      if (guard.isCurrent(operation.epoch)) setMessage("error", "The result could not be confirmed", "Stay in this browser and retry the same step. Your retry reference has been kept.");
+      if (stillCurrent()) unknownResult();
     } finally {
       const current = guard.isCurrent(operation.epoch);
       guard.finish(operation.epoch);
@@ -1278,6 +1336,7 @@ export function startSetupApplication({
     guard.invalidate(); scrubCredentials(); clearMessage(); showVerificationView(); refreshPendingClaims();
     replaceEmailFragment(null);
     emailRequestId = null;
+    setBusy(false);
   });
   providerSelect.addEventListener("change", () => {
     if (busy || currentDelivery !== null || !config?.lemonEnabled) return;
