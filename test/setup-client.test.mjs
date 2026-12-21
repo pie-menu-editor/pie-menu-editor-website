@@ -35,6 +35,7 @@ import {
   readSetupRoute,
   rejectedOperationMessage,
   removePendingOperations,
+  startSetupApplication,
 } from "../dist/setup/app.mjs";
 
 const root = new URL("../", import.meta.url);
@@ -52,6 +53,237 @@ test("email recovery keeps receipt authority durable and out of the URL", () => 
   assert.equal(emailRecoveryRequestId(`#email-recovery=${id}&code=12345678`), null);
   assert.throws(() => emailRecoveryFragment(receiver.proof));
   assert.throws(() => persistEmailReceiver({setItem() {}, getItem() { return null; }}, id, receiver), StorageProofError);
+});
+
+// Exercise the shipped app's event handlers with a tab whose network and visibility
+// transitions we control. No request can leave this fixture.
+function recoveryTab({ storage = new FakeStorage(), hash = "" } = {}) {
+  const element = () => ({
+    value: "", textContent: "", dataset: {}, hidden: false,
+    addEventListener(type, handler) { this[type] = handler; },
+    querySelector: () => ({}), replaceChildren() {}, scrollIntoView() {},
+  });
+  const elements = new Map();
+  const field = id => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  const location = { origin: "https://setup.invalid", search: "?action=replace", hash };
+  const win = { ...element(), location, history: {
+    replaceState(_state, _title, fragment) { location.hash = fragment; },
+  } };
+  const doc = {
+    ...element(), visibilityState: "visible", getElementById: field, querySelectorAll: () => [],
+    querySelector: selector => ({ content: {
+      'meta[name="pme-setup-origin"]': location.origin,
+      'meta[name="pme-service-origin"]': "https://service.invalid",
+      'meta[name="pme-lemon-mode"]': "disabled",
+    }[selector] }),
+  };
+  const calls = [];
+  startSetupApplication({
+    documentSource: doc, windowSource: win, storage, cryptoSource: globalThis.crypto,
+    fetchImplementation: (url, { body }) => new Promise((resolve, reject) => {
+      calls.push({ url, body: JSON.parse(body), respond: (data, status = 200) => resolve(Response.json(data, { status })), reject });
+    }),
+  });
+  function visible(value) {
+    doc.visibilityState = value ? "visible" : "hidden";
+    doc.visibilitychange();
+  }
+  function send() {
+    field("email-recovery-open").click();
+    field("email-purchase-key").value = "purchase-input";
+    field("email-provider").value = "gumroad";
+    return field("email-request-button").click();
+  }
+  function confirm() {
+    field("email-replace-confirmation").checked = true;
+    field("email-replace-confirmation").change();
+    assert.equal(field("email-confirm-button").disabled, false);
+    return field("email-confirm-button").click();
+  }
+  return { win, calls, location, storage, field, visible, send, confirm };
+}
+
+test("switching to mail or losing the send response keeps the original code entry and request ID", async () => {
+  for (const outcome of ["accepted", "disconnected", "gateway"]) {
+    const tab = recoveryTab();
+    const sent = tab.send();
+    const request = tab.calls[0];
+    const id = request.body.request_id;
+    assert.equal(tab.location.hash, emailRecoveryFragment(id));
+    tab.visible(false);
+    if (outcome === "disconnected") request.reject(new Error("connection lost"));
+    else request.respond({}, outcome === "accepted" ? 202 : 502);
+    await sent;
+    tab.visible(true);
+    assert.equal(tab.field("email-code-fields").hidden, false);
+    assert.equal(tab.field("email-request-fields").hidden, true);
+    assert.equal(tab.field("email-purchase-key").value, "");
+    assert.equal(tab.storage.length, 0);
+    tab.field("email-code").value = "12345678";
+    const verified = tab.field("email-verify-button").click();
+    assert.equal(tab.calls.length, 2);
+    assert.match(tab.calls[1].url, /\/verify$/);
+    assert.equal(tab.calls[1].body.request_id, id);
+    tab.visible(false);
+    tab.calls[1].respond({ status: "verified" });
+    await verified;
+    tab.visible(true);
+    assert.equal(tab.field("email-confirm-fields").hidden, false);
+    assert.equal(tab.field("email-confirm-button").disabled, true);
+    assert.equal(tab.field("email-code").value, "");
+    assert.doesNotMatch([...tab.storage.values()].join(""), /purchase-input|12345678/);
+  }
+});
+
+test("leaving before the send response can resume from the fragment, but a different link or cancellation takes precedence", async () => {
+  const tab = recoveryTab();
+  const pending = tab.send();
+  const id = tab.calls[0].body.request_id;
+  tab.win.pagehide();
+  tab.calls[0].respond({}, 202);
+  await pending;
+  tab.win.pageshow();
+  assert.equal(emailRecoveryRequestId(tab.location.hash), id);
+  assert.equal(tab.field("email-code-fields").hidden, false);
+  tab.field("email-recovery-cancel").click();
+  assert.equal(emailRecoveryRequestId(tab.location.hash), null);
+  assert.equal(tab.field("email-recovery-panel").hidden, true);
+  const second = tab.send();
+  const other = crypto.randomUUID();
+  tab.location.hash = emailRecoveryFragment(other);
+  tab.win.hashchange();
+  tab.calls[1].respond({}, 202);
+  await second;
+  assert.equal(emailRecoveryRequestId(tab.location.hash), other);
+  assert.equal(tab.field("email-code-fields").hidden, false);
+  assert.equal(tab.field("message").hidden, true);
+});
+
+test("a rejected send clears the provisional link and allows a new request", async () => {
+  const tab = recoveryTab();
+  const pending = tab.send();
+  tab.calls[0].respond({}, 429);
+  await pending;
+  assert.equal(emailRecoveryRequestId(tab.location.hash), null);
+  assert.equal(tab.field("email-request-fields").hidden, false);
+  assert.equal(tab.field("email-request-button").disabled, false);
+  assert.equal(tab.field("email-code-fields").hidden, true);
+  assert.equal(tab.field("message").dataset.kind, "error");
+});
+
+test("an explicit verification refusal is distinct from a lost response", async () => {
+  const id = crypto.randomUUID();
+  const tab = recoveryTab({ hash: emailRecoveryFragment(id) });
+  tab.field("email-code").value = "12345678";
+  const sent = tab.field("email-verify-button").click();
+  tab.calls[0].respond({ status: "unavailable" });
+  await sent;
+  assert.match(tab.field("message-title").textContent, /code could not be verified/i);
+  assert.equal(tab.field("email-code-fields").hidden, false);
+  assert.equal(tab.field("email-confirm-fields").hidden, true);
+  assert.equal(emailRecoveryRequestId(tab.location.hash), id);
+});
+
+test("a lost verification response preserves the receiving browser's proof for another attempt", async () => {
+  const id = crypto.randomUUID();
+  const tab = recoveryTab({ hash: emailRecoveryFragment(id) });
+  tab.field("email-code").value = "12345678";
+  const first = tab.field("email-verify-button").click();
+  tab.calls[0].reject(new Error("connection lost"));
+  await first;
+  assert.equal(tab.field("email-code-fields").hidden, false);
+  assert.equal(tab.field("email-code").value, "");
+  tab.field("email-code").value = "12345678";
+  const retry = tab.field("email-verify-button").click();
+  assert.deepEqual(tab.calls[1].body, tab.calls[0].body);
+  tab.calls[1].respond({ status: "verified" });
+  await retry;
+  assert.equal(tab.field("email-confirm-button").textContent, "Replace access");
+});
+
+test("a hidden or interrupted replacement can be explicitly retrieved with the same proof without storing secrets", async () => {
+  for (const interrupted of [false, true]) {
+    const id = crypto.randomUUID();
+    const storage = new FakeStorage();
+    const receiver = { proof: deterministicKey(42), createdAt: Date.now(), verified: true };
+    persistEmailReceiver(storage, id, receiver);
+    const hash = emailRecoveryFragment(id);
+    const tab = recoveryTab({ storage, hash });
+    const pending = tab.confirm();
+    const delivered = { status: "succeeded", delivery: {
+      status: "delivered", delivery_id: "delivery-id", repository_token: "private-token", recovery_secret: "private-recovery",
+    } };
+    tab.visible(false);
+    if (interrupted) tab.calls[0].reject(new Error("connection lost"));
+    else tab.calls[0].respond(delivered);
+    await pending;
+    tab.visible(true);
+    assert.equal(tab.calls.length, 1);
+    assert.equal(tab.field("repository-token").textContent, "");
+    assert.equal(tab.field("recovery-secret").textContent, "");
+    assert.match(tab.field("email-confirm-button").textContent, /retrieve/i);
+    assert.equal(tab.field("email-replace-confirmation").checked, false);
+    assert.equal(tab.field("email-confirm-button").disabled, true);
+    assert.doesNotMatch([...storage.values()].join(""), /private-token|private-recovery/);
+    const resume = recoveryTab({ storage, hash });
+    assert.equal(resume.calls.length, 0);
+    assert.equal(resume.field("email-confirm-button").disabled, true);
+    const retry = resume.confirm();
+    assert.deepEqual(resume.calls[0].body, { request_id: id, receiver_proof: receiver.proof });
+    resume.calls[0].respond(delivered);
+    await retry;
+    assert.equal(resume.field("repository-token").textContent, "private-token");
+    assert.equal(resume.field("recovery-secret").textContent, "private-recovery");
+  }
+});
+
+test("a pending confirmation cannot display credentials after changing links or completing in another tab", async () => {
+  for (const changedLink of [true, false]) {
+    const id = crypto.randomUUID();
+    const storage = new FakeStorage();
+    persistEmailReceiver(storage, id, { proof: deterministicKey(43), createdAt: Date.now(), verified: true });
+    const tab = recoveryTab({ storage, hash: emailRecoveryFragment(id) });
+    const pending = tab.confirm();
+    // Navigation and storage changes take effect before their event handlers run.
+    if (changedLink) tab.location.hash = emailRecoveryFragment(crypto.randomUUID());
+    else storage.removeItem(storage.key(0));
+    tab.calls[0].respond({ status: "succeeded", delivery: {
+      status: "delivered", delivery_id: "delivery-id", repository_token: "private-token", recovery_secret: "private-recovery",
+    } });
+    await pending;
+    assert.equal(tab.field("repository-token").textContent, "");
+    assert.equal(tab.field("recovery-secret").textContent, "");
+    assert.equal(tab.field("credentials-panel").hidden, true);
+  }
+});
+
+test("a late verification cannot restore the receiver another tab finished", async () => {
+  const id = crypto.randomUUID();
+  const tab = recoveryTab({ hash: emailRecoveryFragment(id) });
+  tab.field("email-code").value = "12345678";
+  const verification = tab.field("email-verify-button").click();
+  const key = tab.storage.key(0);
+  tab.storage.removeItem(key);
+  tab.win.storage({ key, newValue: null });
+  tab.calls[0].respond({ status: "verified" });
+  await verification;
+  assert.equal(tab.storage.length, 0);
+  assert.equal(tab.field("email-confirm-fields").hidden, true);
+});
+
+test("a late send result respects verification already completed in another tab", async () => {
+  const tab = recoveryTab();
+  const pending = tab.send();
+  const id = tab.calls[0].body.request_id;
+  persistEmailReceiver(tab.storage, id, { proof: deterministicKey(44), createdAt: Date.now(), verified: true });
+  tab.calls[0].reject(new Error("connection lost"));
+  await pending;
+  assert.equal(tab.field("email-confirm-fields").hidden, false);
+  assert.equal(tab.field("email-confirm-button").disabled, true);
+  assert.equal(tab.field("message").hidden, true);
 });
 
 test("idempotency keys canonically encode 32 random bytes", () => {
