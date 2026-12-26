@@ -79,6 +79,10 @@
           >
         </div>
         <p class="field-help" id="purchase-help">
+          <span id="installment-help" hidden>
+            <strong>Paying in installments?</strong> Set up once after your first payment.
+            Keep the same Repository token. Later payments require no setup.<br>
+          </span>
           Do not let a shared browser or password manager save this value.
         </p>
       </div>
