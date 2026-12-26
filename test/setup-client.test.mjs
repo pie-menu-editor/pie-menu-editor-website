@@ -57,27 +57,27 @@ test("email recovery keeps receipt authority durable and out of the URL", () => 
 
 // Exercise the shipped app's event handlers with a tab whose network and visibility
 // transitions we control. No request can leave this fixture.
-function recoveryTab({ storage = new FakeStorage(), hash = "" } = {}) {
+function recoveryTab({ storage = new FakeStorage(), hash = "", search = "?action=replace", lemon = "disabled" } = {}) {
   const element = () => ({
     value: "", textContent: "", dataset: {}, hidden: false,
     addEventListener(type, handler) { this[type] = handler; },
-    querySelector: () => ({}), replaceChildren() {}, scrollIntoView() {},
+    querySelector: () => ({}), replaceChildren() {}, append() {}, scrollIntoView() {},
   });
   const elements = new Map();
   const field = id => {
     if (!elements.has(id)) elements.set(id, element());
     return elements.get(id);
   };
-  const location = { origin: "https://setup.invalid", search: "?action=replace", hash };
+  const location = { origin: lemon === "test" ? "https://setup-staging.pie-menu-editor.com" : "https://setup.invalid", search, hash };
   const win = { ...element(), location, history: {
     replaceState(_state, _title, fragment) { location.hash = fragment; },
   } };
   const doc = {
-    ...element(), visibilityState: "visible", getElementById: field, querySelectorAll: () => [],
+    ...element(), visibilityState: "visible", getElementById: field, createElement: element, querySelectorAll: () => [],
     querySelector: selector => ({ content: {
       'meta[name="pme-setup-origin"]': location.origin,
       'meta[name="pme-service-origin"]': "https://service.invalid",
-      'meta[name="pme-lemon-mode"]': "disabled",
+      'meta[name="pme-lemon-mode"]': lemon,
     }[selector] }),
   };
   const calls = [];
@@ -452,6 +452,53 @@ test("update-access responses are bounded to canonical state and UTC date", () =
   ]) {
     assert.equal(parseUpdateAccess(payload, true), null);
   }
+});
+
+test("installment receipts use the existing token and payment failures point to Gumroad", async () => {
+  for (const [error, kind, title, body] of [
+    ["installment_already_claimed", "info", /already set up/, /current Repository token/],
+    ["installment_payment_required", "error", /payment on Gumroad/, /payment method/],
+  ]) {
+    const tab = recoveryTab({ search: "" });
+    assert.equal(tab.field("installment-help").hidden, false);
+    tab.field("purchase-key").value = "same-key-as-first-receipt";
+    const request = tab.field("claim-button").click();
+    assert.match(tab.calls[0].url, /claims\/gumroad$/);
+    tab.calls[0].respond({ error }, 403);
+    await request;
+    assert.equal(tab.field("message").dataset.kind, kind);
+    assert.match(tab.field("message-title").textContent, title);
+    assert.match(tab.field("message-body").textContent, body);
+    assert.doesNotMatch(tab.field("message-body").textContent, /Replace access|same-key-as-first-receipt/);
+    assert.equal(tab.field("purchase-key").value, "");
+    assert.equal(tab.field("credentials-panel").hidden, true);
+    assert.equal(tab.storage.length, 0);
+    assert.equal(tab.calls.length, 1);
+  }
+});
+
+test("installment instructions only appear for Gumroad setup", () => {
+  const tab = recoveryTab({ search: "", lemon: "test" });
+  const provider = tab.field("purchase-provider");
+  for (const name of ["lemonsqueezy", "gumroad"]) {
+    provider.value = name;
+    provider.change();
+    assert.equal(tab.field("installment-help").hidden, name !== "gumroad");
+  }
+  for (const action of ["renew", "status", "replace"]) {
+    assert.equal(recoveryTab({ search: "?action=" + action }).field("installment-help").hidden, true);
+  }
+});
+
+test("no entitlement does not promise expired access to earlier downloads", async () => {
+  const tab = recoveryTab({ search: "?action=status" });
+  tab.field("recovery-credential").value = "test-secret";
+  const request = tab.field("claim-button").click();
+  tab.calls[0].respond({ status: "succeeded", update_access: { state: "expired", updates_through: null } });
+  await request;
+  assert.equal(tab.field("result-state").textContent, "Unavailable");
+  assert.match(tab.field("result-summary").textContent, /check your payment on Gumroad/);
+  assert.doesNotMatch(tab.field("result-summary").textContent, /remain available/);
 });
 
 test("an already registered purchase is routed to replacement instead of a value check", () => {

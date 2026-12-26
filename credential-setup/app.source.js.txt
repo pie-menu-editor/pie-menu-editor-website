@@ -457,6 +457,22 @@ export function formatUtcDate(instant) {
  * the replacement flow instead of being told to re-check a valid value.
  */
 export function rejectedOperationMessage(operation, category) {
+  if (operation === "claim" && category === "installment_already_claimed") {
+    return {
+      kind: "info",
+      title: "You're already set up",
+      body: "Keep using your current Repository token. Later installments are part of the same purchase. "
+        + "You can close this page. If you just fixed a payment, allow time for the next daily check.",
+    };
+  }
+  if (operation === "claim" && category === "installment_payment_required") {
+    return {
+      title: "Check your installment payment on Gumroad",
+      body: "Gumroad couldn't collect a payment. Open your Gumroad receipt to update your payment method. "
+        + "Keep your existing token. After payment succeeds, access resumes at the next successful daily check. "
+        + "If this is your first setup, try again after payment succeeds.",
+    };
+  }
   if (operation === "claim" && category === "sale_already_claimed") {
     return {
       title: "This purchase is already set up",
@@ -604,6 +620,7 @@ export function startSetupApplication({
   const verifyDescription = documentSource.getElementById("verify-description");
   const lemonOfferScope = documentSource.getElementById("lemon-offer-scope");
   const claimPreview = documentSource.getElementById("claim-preview");
+  const installmentHelp = documentSource.getElementById("installment-help");
   const purchaseGroup = documentSource.getElementById("purchase-group");
   const purchaseKeyInput = documentSource.getElementById("purchase-key");
   const providerGroup = documentSource.getElementById("purchase-provider-group");
@@ -731,6 +748,7 @@ export function startSetupApplication({
     verifyDescription.textContent = copy.description;
     lemonOfferScope.hidden = currentOperation !== "claim" || currentProvider !== "lemonsqueezy";
     claimPreview.hidden = currentOperation !== "claim";
+    installmentHelp.hidden = currentOperation !== "claim" || currentProvider !== "gumroad";
     claimButton.textContent = copy.action;
     purchaseGroup.hidden = currentOperation === "status" || currentOperation === "reissue";
     providerGroup.hidden = currentOperation !== "claim" || !config?.lemonEnabled;
@@ -793,13 +811,16 @@ export function startSetupApplication({
     resultHeading.textContent = operation === "renew" ? "Extension applied" : "Current access";
     resultSummary.textContent = operation === "renew"
       ? "Your PME-F update-access date has been updated."
-      : access.state === "active"
-        ? "Update access is active."
-        : "Update access has expired. Eligible earlier releases remain available.";
+      : access.updatesThrough === null
+        ? "Repository downloads are unavailable. If you pay in installments, check your payment on Gumroad. "
+          + "Keep your current token. If your payments are up to date and access stays unavailable, contact support."
+        : access.state === "active"
+          ? "Update access is active."
+          : "Update access has expired. Eligible earlier releases remain available.";
     resultStateRow.hidden = access.state === undefined;
     resultState.textContent = access.state === undefined
       ? ""
-      : access.state === "active" ? "Active" : "Expired";
+      : access.updatesThrough === null ? "Unavailable" : access.state === "active" ? "Active" : "Expired";
     resultDate.textContent = access.updatesThrough === null
       ? "Not available"
       : `${formatUtcDate(access.updatesThrough)} (UTC)`;
@@ -1221,7 +1242,7 @@ export function startSetupApplication({
           refreshPendingClaims();
         }
         const rejection = rejectedOperationMessage(submittedOperation, category);
-        setMessage("error", rejection.title, rejection.body);
+        setMessage(rejection.kind ?? "error", rejection.title, rejection.body);
       } else {
         setMessage(
           "error",
